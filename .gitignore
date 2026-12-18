@@ -1,0 +1,35 @@
+# Runtime output — never commit local VPS data
+/reports/
+/backups/
+*.log
+*.sqlite3
+*.db
+*-dry-run*.txt
+latest-*.txt
+
+# Local baseline audits / snapshots from development hosts
+/pre-cleanup-audit-*/
+*baseline*
+*hardening*/*
+
+# Secrets & host-specific config (defence in depth)
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+authorized_keys
+known_hosts
+.env
+*.env
+config.json
+runtime*.json
+*.bak
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
