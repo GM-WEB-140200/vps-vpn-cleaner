@@ -5,19 +5,19 @@ management panels from **Ubuntu 24.04 LTS** servers and returns the host close
 to a clean Ubuntu — without reinstalling the OS, and without touching SSH,
 Fail2Ban (if installed), networking or system services.
 
-Status: **V1.0.0** — developed and dry-run tested on Ubuntu 24.04; the real
+Status: **V1.0.1** — safety fixes over V1.0.0, dry-run tested on Ubuntu 24.04
+(local candidate pending publication approval; see CHANGELOG.md). The real
 `--execute` path is intentionally conservative (see Safety). Only Ubuntu
-24.04 LTS is claimed as supported in V1.0.
+24.04 LTS is claimed as supported.
 
 ## Quick start (one command)
 
-Replace `OWNER/REPOSITORY` with the actual GitHub coordinates after
-publishing (see PUBLISHING.md), download the script **to a file**, verify its
+Download the script **to a file** at the pinned release tag, verify its
 checksum, and only then run it — never `curl | bash`:
 
 ```bash
-curl -fsSLo /tmp/vpn-cleaner.sh https://raw.githubusercontent.com/OWNER/REPOSITORY/main/vpn-cleaner.sh
-curl -fsSLo /tmp/vpn-cleaner.sh.sha256 https://raw.githubusercontent.com/OWNER/REPOSITORY/main/vpn-cleaner.sh.sha256
+curl -fsSLo /tmp/vpn-cleaner.sh https://raw.githubusercontent.com/GM-WEB-140200/vps-vpn-cleaner/v1.0.1/vpn-cleaner.sh
+curl -fsSLo /tmp/vpn-cleaner.sh.sha256 https://raw.githubusercontent.com/GM-WEB-140200/vps-vpn-cleaner/v1.0.1/vpn-cleaner.sh.sha256
 cd /tmp && sha256sum -c vpn-cleaner.sh.sha256
 sudo bash /tmp/vpn-cleaner.sh --execute
 ```
@@ -31,13 +31,14 @@ bash vpn-cleaner.sh --report   # same
 bash vpn-cleaner.sh --self-test
 ```
 
-For a persistent record, download into a directory you keep (reports and
-pre-execute backups are written next to the script):
+For a persistent record, download into a directory you keep (reports are
+written next to the script; pre-execute backups always go to the persistent
+root-only `/var/backups/vps-vpn-cleaner/`, never only to `/tmp`):
 
 ```bash
 mkdir -p ~/vps-vpn-cleaner && cd ~/vps-vpn-cleaner
-curl -fsSLo vpn-cleaner.sh https://raw.githubusercontent.com/OWNER/REPOSITORY/main/vpn-cleaner.sh
-curl -fsSLo vpn-cleaner.sh.sha256 https://raw.githubusercontent.com/OWNER/REPOSITORY/main/vpn-cleaner.sh.sha256
+curl -fsSLo vpn-cleaner.sh https://raw.githubusercontent.com/GM-WEB-140200/vps-vpn-cleaner/v1.0.1/vpn-cleaner.sh
+curl -fsSLo vpn-cleaner.sh.sha256 https://raw.githubusercontent.com/GM-WEB-140200/vps-vpn-cleaner/v1.0.1/vpn-cleaner.sh.sha256
 sha256sum -c vpn-cleaner.sh.sha256
 sudo bash vpn-cleaner.sh --execute
 ```
@@ -54,12 +55,25 @@ sudo bash vpn-cleaner.sh --execute
    its discovered DB file and nftables tables present (if absent, that is
    recorded honestly and nothing is claimed to be preserved).
 2. **Detection + plan report** (same engine as dry-run).
-3. **Backup** of protected configs (SSH config/drop-ins, authorized_keys,
-   Fail2Ban config + consistent SQLite backup, network/`sshd -T` snapshot)
-   into `backups/pre-execute-<timestamp>/`.
+3. **Backup (verified, fail-closed)** of protected configs (SSH config/
+   drop-ins, authorized_keys, Fail2Ban config + consistent SQLite backup,
+   `sshd -T` and network snapshots) into
+   `/var/backups/vps-vpn-cleaner/pre-execute-<timestamp>/` (root-only, 700).
+   The tarball and SQLite copy are verified before anything else proceeds;
+   without a verified backup the run aborts.
 4. **Interactive confirmation on a TTY** — the tool refuses to run without
-   one (`ssh -tt` required). You must type exactly, for the current host:
-   `DELETE VPN SOFTWARE FROM <current-hostname>`
+   one (`ssh -tt` required). The hostname in the phrase comes from the
+   `hostname` command, never from environment variables. You must type
+   exactly, for the current host: `DELETE VPN SOFTWARE FROM <current-hostname>`
+   Then, if Docker objects exist, a **second, separate Docker confirmation**:
+   every container/image/volume/network is classified as *linked* (proven
+   VPN/panel evidence) or *unknown*. Type
+   `DELETE LINKED DOCKER FROM <current-hostname>` to remove only linked
+   objects and keep the engine, or `DELETE ALL DOCKER FROM <current-hostname>`
+   for full Docker removal including unknown objects. Anything else aborts
+   before any deletion. If the Docker daemon is unavailable, execution
+   aborts immediately — Docker storage is never touched in that state;
+   restore the daemon (`systemctl start docker`) and re-run.
 5. **Staged removal:** linked units → Docker containers/images/volumes/
    networks → Docker packages (simulation-guarded APT purge) and repo →
    planned panel/engine dirs & files → remaining planned packages →
@@ -67,9 +81,11 @@ sudo bash vpn-cleaner.sh --execute
    execution aborts *before* package/dir deletion. No `apt autoremove`, no
    firewall flush commands anywhere in the script.
 6. **Post-checks by snapshot comparison:** effective `sshd -T` identical,
-   authorized_keys fingerprints identical, Fail2Ban (if present) active with
-   DB, its discovered nft tables and every pre-existing ban intact, default
-   route present, UFW state unchanged. Mismatches abort with a clear error.
+   authorized_keys fingerprints identical, network snapshot identical
+   (hostname, primary interface and its addresses, default IPv4 route, IPv6
+   routes if any, networkd/resolved states, DNS servers), Fail2Ban (if
+   present) active with DB, its discovered nft tables and every pre-existing
+   ban intact, UFW state unchanged. Mismatches abort with a clear error.
    **No reboot is ever performed.**
 
 Re-running after a partial cleanup is safe: detection is dynamic and missing
@@ -140,12 +156,13 @@ README.md  PUBLISHING.md  CHANGELOG.md
 PROTECTED_COMPONENTS.md   preservation list (mirrored in code)
 SUPPORTED_COMPONENTS.md   detection coverage matrix
 tests/                    read-only tests + fixtures
-reports/  backups/        generated at runtime (git-ignored)
+reports/                  generated at runtime (git-ignored);
+                          pre-execute backups: /var/backups/vps-vpn-cleaner/
 ```
 
-Env overrides are for tests/operators and are refused during `--execute`
-where they would weaken safety: `VPN_CLEANER_ROOT_PREFIX`,
+Env overrides exist for tests/dry-runs only. During `--execute` **every**
+`VPN_CLEANER_*` variable is refused except `VPN_CLEANER_EXPECTED_SHA256`
+(the script's own integrity check): `VPN_CLEANER_ROOT_PREFIX`,
 `VPN_CLEANER_DISABLE_DOCKER_DETECT`, `VPN_CLEANER_DISABLE_FAIL2BAN_DETECT`,
-`VPN_CLEANER_HOSTNAME`, `VPN_CLEANER_EXPECTED_HOSTNAME`,
-`VPN_CLEANER_EXPECTED_IP`, `VPN_CLEANER_EXPECTED_SHA256`,
-`VPN_CLEANER_REPORTS_DIR`, `VPN_CLEANER_PROJECT_DIR`.
+`VPN_CLEANER_EXPECTED_HOSTNAME`, `VPN_CLEANER_EXPECTED_IP`,
+`VPN_CLEANER_REPORTS_DIR`, `VPN_CLEANER_PROJECT_DIR` and any others.

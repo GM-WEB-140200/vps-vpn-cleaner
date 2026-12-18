@@ -9,7 +9,7 @@ SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" 2>/dev/null && pwd || echo .)"
 PROJECT_DIR="${VPN_CLEANER_PROJECT_DIR:-$SCRIPT_DIR}"
 REPORTS_DIR="${VPN_CLEANER_REPORTS_DIR:-$PROJECT_DIR/reports}"
-VERSION="1.0.0"
+VERSION="1.0.1"
 # Optional identity expectations (tests/operators only). Empty = auto-detect from the live host.
 EXPECTED_HOSTNAME="${VPN_CLEANER_EXPECTED_HOSTNAME:-}"
 EXPECTED_IP="${VPN_CLEANER_EXPECTED_IP:-}"
@@ -68,6 +68,12 @@ DETECTED_ENGINES=(); DETECTED_PANELS=(); DETECTED_PACKAGES=()
 PLAN_PACKAGES=(); PLAN_DIRS=(); PLAN_FILES=(); PLAN_UNITS=(); PLAN_TIMERS=(); PLAN_CRON=()
 REVIEW_ITEMS=(); PROTECTED_FOUND=()
 DOCKER_CONTAINERS=(); DOCKER_IMAGES=(); DOCKER_VOLUMES=(); DOCKER_NETWORKS=(); DOCKER_PACKAGES=()
+DOCKER_LINKED_CONTAINERS=(); DOCKER_UNKNOWN_CONTAINERS=()
+DOCKER_LINKED_IMAGES=(); DOCKER_UNKNOWN_IMAGES=()
+DOCKER_LINKED_VOLUMES=(); DOCKER_UNKNOWN_VOLUMES=()
+DOCKER_LINKED_NETWORKS=(); DOCKER_UNKNOWN_NETWORKS=()
+DOCKER_DAEMON_UNAVAILABLE=0
+DOCKER_MODE=""
 FIREWALL_PLAN=(); VPN_INTERFACES=(); WEB_REVIEW=(); CERT_PLAN=()
 TABLE_ROWS=()
 UFW_STATE_BEFORE="unknown"
@@ -79,6 +85,7 @@ SSH_PORT_VAL=""
 PRIMARY_IFACE=""
 PRIMARY_IP_VAL=""
 SSH_T_BEFORE=""
+NETWORK_SNAPSHOT_BEFORE=""
 AUTHKEY_FILES=()
 F2B_TABLES=()
 
@@ -115,9 +122,25 @@ normalize_path() {
 }
 # --- Dynamic host identity (no hard-coded host/IP anywhere in this tool) ---
 current_hostname() {
-  if [[ -n "${VPN_CLEANER_HOSTNAME:-}" ]]; then printf '%s' "$VPN_CLEANER_HOSTNAME"; return 0; fi
-  if [[ -n "${EXPECTED_HOSTNAME:-}" ]]; then printf '%s' "$EXPECTED_HOSTNAME"; return 0; fi
+  # Hostname ALWAYS comes from the system `hostname` command — never from env.
   hostname 2>/dev/null || echo unknown
+}
+network_snapshot() {
+  local iface; iface="$(primary_iface)"
+  {
+    echo "hostname=$(hostname 2>/dev/null || echo unknown)"
+    echo "primary_interface=$iface"
+    echo "primary_ip=$(current_primary_ip || true)"
+    echo "iface_ipv4:"
+    [[ -n "$iface" ]] && ip -4 addr show dev "$iface" 2>/dev/null | awk '/inet /{print "  "$0}'
+    echo "default_ipv4_route: $(ip route 2>/dev/null | awk '/^default /{print; exit}')"
+    echo "ipv6_routes:"
+    ip -6 route 2>/dev/null | sed 's/^/  /'
+    echo "networkd=$(systemctl is-active systemd-networkd.service 2>/dev/null || echo unknown)"
+    echo "resolved=$(systemctl is-active systemd-resolved.service 2>/dev/null || echo unknown)"
+    echo "dns_servers:"
+    (resolvectl dns 2>/dev/null || grep -h '^nameserver' /etc/resolv.conf /run/systemd/resolve/stub-resolv.conf 2>/dev/null || true) | sed 's/^/  /'
+  }
 }
 confirmation_phrase() { printf 'DELETE VPN SOFTWARE FROM %s' "$(current_hostname)"; }
 primary_iface() {
@@ -280,8 +303,16 @@ detect_systemd() {
     base="${unit%% *}"
     if [[ "$base" =~ ^(${ALL_TOKENS_KEYWORDS}) ]]; then
       if in_array "$base" "${PROTECTED_UNITS[@]}"; then warn "protected unit matched token, keeping: $base"; continue; fi
+      # Vendor units (/usr/lib/systemd/system) belong to a package: disable-only
+      # here; their files are removed by the package purge, never by rm.
+      # Custom units (/etc/systemd/system) are planned for disable + file removal.
+      local _frag; _frag="$(systemctl show "$base" -p FragmentPath --value 2>/dev/null || true)"
       add_unique PLAN_UNITS "$base"
-      add_row "systemd-unit:$base" "unit file present" "disable+remove unit file" "unit name matches VPN/panel token"
+      if [[ "$_frag" == /usr/lib/systemd/system/* ]]; then
+        add_row "systemd-unit:$base" "vendor unit ($base$_frag)" "disable in execute; file removed via package purge only" "unit name matches VPN/panel token; vendor FragmentPath $_frag is never rm-ed directly"
+      else
+        add_row "systemd-unit:$base" "custom unit file present" "disable+remove unit file" "unit name matches VPN/panel token"
+      fi
     fi
   done < <(systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' || true)
   while IFS= read -r unit; do
@@ -389,25 +420,149 @@ detect_docker() {
     docker_residual_paths || true
     return 0
   fi
-  docker info >/dev/null 2>&1 || { warn "docker CLI present but daemon unreachable; recording CLI and residual paths only"; add_row "docker" "CLI present, daemon unreachable" "manual-review" "daemon not reachable at detection time"; docker_residual_paths || true; return 0; }
-  add_row "docker-engine" "daemon reachable ($(docker version --format '{{.Server.Version}}' 2>/dev/null || echo version-unknown))" "stop+purge engine in execute stage" "Docker on this host is panel/VPN-only per baseline; execute re-checks containers"
+  if ! docker info >/dev/null 2>&1; then
+    # CRITICAL: CLI present but daemon down. Docker storage MUST NOT be planned
+    # for deletion in this state (containers/images may be in unknown state).
+    DOCKER_DAEMON_UNAVAILABLE=1
+    warn "docker daemon UNAVAILABLE: Docker storage will NOT be planned for removal; restore daemon availability (systemctl start docker) and re-run"
+    add_row "docker" "CLI present, daemon UNAVAILABLE" "KEEP storage - NO deletion planned" "daemon unavailable: removing /var/lib/docker or /var/lib/containerd in this state is forbidden; execute will abort"
+    return 0
+  fi
+  add_row "docker-engine" "daemon reachable ($(docker version --format '{{.Server.Version}}' 2>/dev/null || echo version-unknown))" "explicit full/linked removal only after second confirmation" "Docker presence alone does not prove VPN ownership; objects are classified below"
   local id name
   while IFS= read -r id; do [[ -n "$id" ]] && add_unique DOCKER_CONTAINERS "$id"; done < <(docker ps -aq 2>/dev/null || true)
-  while IFS= read -r name; do
-    [[ -z "$name" ]] && continue
-    local img ports
-    img="$(docker inspect --format '{{.Config.Image}}' "$name" 2>/dev/null || echo unknown)"
-    add_row "docker-container:$name" "exists, image=$img" "stop+remove container (all containers)" "full Docker removal on this host per task sec.4; env/cmd not inspected"
-  done < <(docker ps -a --format '{{.Names}}' 2>/dev/null || true)
-  while IFS= read -r id; do [[ -n "$id" ]] && add_unique DOCKER_IMAGES "$id"; done < <(docker images -q 2>/dev/null | sort -u || true)
-  ((${#DOCKER_IMAGES[@]} > 0)) && add_row "docker-images" "${#DOCKER_IMAGES[@]} unique image(s)" "remove all images (rmi)" "full Docker removal"
-  while IFS= read -r id; do [[ -n "$id" ]] && add_unique DOCKER_VOLUMES "$id"; done < <(docker volume ls -q 2>/dev/null || true)
-  ((${#DOCKER_VOLUMES[@]} > 0)) && add_row "docker-volumes" "${#DOCKER_VOLUMES[@]} volume(s)" "remove all volumes (volume rm)" "full Docker removal"
+  # --- Per-container classification (linked to VPN vs unknown) ---
+  local -a _c_ids=() _c_names=() _c_images=() _c_imageids=() _c_nets=() _c_vols=() _c_mounts=()
+  local -A _c_linked=()
+  local _ids_str; _ids_str="$(docker ps -aq 2>/dev/null || true)"
+  if [[ -n "$_ids_str" ]]; then
+    # shellcheck disable=SC2046
+    while IFS=$'\t' read -r _cid _nm _img _iid _nets _vols _mounts; do
+      [[ -z "$_nm" ]] && continue
+      _c_ids+=("$_cid"); _c_names+=("$_nm"); _c_images+=("$_img"); _c_imageids+=("$_iid"); _c_nets+=("$_nets"); _c_vols+=("$_vols"); _c_mounts+=("$_mounts")
+      local _low="$_nm $_img" _reason="" _pd
+      _low="${_low,,}"
+      if [[ "$_low" =~ (${ALL_TOKENS_KEYWORDS}) ]]; then
+        _reason="name/image token"
+      else
+        for _pd in "${PLAN_DIRS[@]}"; do
+          if [[ ";$_mounts;" == *";$_pd"* ]]; then _reason="mount under planned path $_pd"; break; fi
+        done
+      fi
+      [[ -n "$_reason" ]] && _c_linked["$_nm"]="$_reason"
+    done < <(docker inspect $_ids_str 2>/dev/null | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for c in d:
+    nets = ",".join((c.get("NetworkSettings", {}).get("Networks") or {}).keys())
+    vols = []
+    mounts = []
+    for m in c.get("Mounts", []) or []:
+        mounts.append(m.get("Source", ""))
+        if m.get("Type") == "volume" and m.get("Name"):
+            vols.append(m.get("Name"))
+    print("\t".join([c.get("Id", ""), (c.get("Name", "") or "").lstrip("/"), (c.get("Config", {}) or {}).get("Image", ""), c.get("Image", ""), nets, ",".join(vols), ";".join(mounts)]))
+' || true)
+  fi
+  # Network propagation: sharing a network with a linked container links a container too.
+  local _iter _i _j _net _other
+  for _iter in 1 2 3; do
+    for _i in "${!_c_names[@]}"; do
+      local _nm0="${_c_names[$_i]}"
+      [[ -n "${_c_linked[$_nm0]:-}" ]] && continue
+      for _j in "${!_c_names[@]}"; do
+        local _nm1="${_c_names[$_j]}"
+        [[ -n "${_c_linked[$_nm1]:-}" ]] || continue
+        local _nets0=",${_c_nets[$_i]}," _nets1=",${_c_nets[$_j]},"
+        for _net in $(printf '%s' "${_c_nets[$_j]}" | tr ',' ' '); do
+          [[ -z "$_net" ]] && continue
+          if [[ "$_nets0" == *",$_net,"* ]]; then _c_linked["$_nm0"]="shares network $_net with ${_nm1}"; break; fi
+        done
+        [[ -n "${_c_linked[$_nm0]:-}" ]] && break
+      done
+    done
+  done
+  for _i in "${!_c_names[@]}"; do
+    local _nm="${_c_names[$_i]}" _img="${_c_images[$_i]}"
+    if [[ -n "${_c_linked[$_nm]:-}" ]]; then
+      add_unique DOCKER_LINKED_CONTAINERS "$_nm"
+      add_row "docker-container:$_nm" "exists, image=$_img, class=linked (${_c_linked[$_nm]})" "remove in execute after Docker confirmation" "proven VPN/panel link: ${_c_linked[$_nm]}; env/cmd not inspected"
+    else
+      add_unique DOCKER_UNKNOWN_CONTAINERS "$_nm"
+      add_row "docker-container:$_nm" "exists, image=$_img, class=unknown" "KEEP unless full-Docker confirmation" "no VPN/panel evidence (name/image/mounts/networks); not removed silently"
+    fi
+  done
+  # --- Images: linked if used by a linked container or repo token matches ---
+  local _iline _iid2 _repo
+  while IFS='|' read -r _iid2 _repo; do
+    [[ -z "$_iid2" ]] && continue
+    add_unique DOCKER_IMAGES "$_iid2"
+    local _usedby="" _j2
+    for _j2 in "${!_c_names[@]}"; do
+      if [[ "${_c_imageids[$_j2]}" == *"$_iid2"* || "$_iid2" == *"$_c_imageids[$_j2]"* ]]; then _usedby="${_c_names[$_j2]}"; break; fi
+    done
+    if [[ -n "$_usedby" && -n "${_c_linked[$_usedby]:-}" ]]; then
+      add_unique DOCKER_LINKED_IMAGES "$_iid2"
+    elif [[ "${_repo,,}" =~ (${ALL_TOKENS_KEYWORDS}) ]]; then
+      add_unique DOCKER_LINKED_IMAGES "$_iid2"
+    else
+      add_unique DOCKER_UNKNOWN_IMAGES "$_iid2"
+      add_row "docker-image:$_repo" "unused-or-unknown image id=$_iid2" "KEEP unless full-Docker confirmation" "no VPN/panel evidence for this image"
+    fi
+  done < <(docker images --format '{{.ID}}|{{.Repository}}:{{.Tag}}' 2>/dev/null || true)
+  ((${#DOCKER_LINKED_IMAGES[@]} > 0)) && add_row "docker-images-linked" "${#DOCKER_LINKED_IMAGES[@]} image(s) linked to VPN" "rmi in execute after Docker confirmation" "used by linked containers or repo token match"
+  # --- Volumes: linked if mounted by a linked container ---
+  local _vol
+  while IFS= read -r _vol; do
+    [[ -z "$_vol" ]] && continue
+    add_unique DOCKER_VOLUMES "$_vol"
+    local _vlinked=""
+    for _j2 in "${!_c_names[@]}"; do
+      [[ -n "${_c_linked[${_c_names[$_j2]}]:-}" ]] || continue
+      if [[ ",${_c_vols[$_j2]}," == *"$_vol"* ]]; then _vlinked="${_c_names[$_j2]}"; break; fi
+    done
+    if [[ -n "$_vlinked" ]]; then
+      add_unique DOCKER_LINKED_VOLUMES "$_vol"
+    else
+      add_unique DOCKER_UNKNOWN_VOLUMES "$_vol"
+      add_row "docker-volume:$_vol" "volume not mounted by any linked container" "KEEP unless full-Docker confirmation" "no proven VPN link for this volume"
+    fi
+  done < <(docker volume ls -q 2>/dev/null || true)
+  ((${#DOCKER_LINKED_VOLUMES[@]} > 0)) && add_row "docker-volumes-linked" "${#DOCKER_LINKED_VOLUMES[@]} volume(s) linked to VPN" "volume rm in execute after Docker confirmation" "mounted by linked containers"
+  # --- Networks: linked by name token or attached linked container ---
   while IFS= read -r name; do
     [[ -z "$name" || "$name" == "bridge" || "$name" == "host" || "$name" == "none" ]] && continue
     add_unique DOCKER_NETWORKS "$name"
+    local _attached="" _nlow="${name,,}"
+    _attached="$(docker network inspect "$name" 2>/dev/null | python3 -c '
+import sys, json
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for n in d:
+    cs = n.get("Containers") or {}
+    print(",".join((v.get("Name", "") or "").lstrip("/") for v in cs.values()))
+' || true)"
+    local _nlinked=""
+    if [[ "$_nlow" =~ (${ALL_TOKENS_KEYWORDS}) ]]; then _nlinked="network name token"; else
+      local _an
+      for _an in $(printf '%s' "$_attached" | tr ',' ' '); do
+        [[ -z "${_c_linked[$_an]:-}" ]] || { _nlinked="attached linked container $_an"; break; }
+      done
+    fi
+    if [[ -n "$_nlinked" ]]; then
+      add_unique DOCKER_LINKED_NETWORKS "$name"
+    else
+      add_unique DOCKER_UNKNOWN_NETWORKS "$name"
+      add_row "docker-network:$name" "custom network, no VPN link proven" "KEEP unless full-Docker confirmation" "no token in name and no linked container attached"
+    fi
   done < <(docker network ls --format '{{.Name}}' 2>/dev/null || true)
-  ((${#DOCKER_NETWORKS[@]} > 0)) && add_row "docker-networks" "custom: $(join_space "${DOCKER_NETWORKS[@]}")" "remove custom networks; builtin networks go with engine" "full Docker removal"
+  ((${#DOCKER_LINKED_NETWORKS[@]} > 0)) && add_row "docker-networks-linked" "custom: $(join_space "${DOCKER_LINKED_NETWORKS[@]}")" "remove in execute after Docker confirmation; builtin networks go with engine" "linked networks"
+  ((${#DOCKER_LINKED_CONTAINERS[@]} + ${#DOCKER_UNKNOWN_CONTAINERS[@]} > 0)) && add_row "docker-classification" "linked containers: ${#DOCKER_LINKED_CONTAINERS[@]} | unknown containers: ${#DOCKER_UNKNOWN_CONTAINERS[@]} | unknown images: ${#DOCKER_UNKNOWN_IMAGES[@]} | unknown volumes: ${#DOCKER_UNKNOWN_VOLUMES[@]} | unknown networks: ${#DOCKER_UNKNOWN_NETWORKS[@]}" "see per-object rows" "second explicit Docker confirmation required in execute"
   local p
   for p in "${DOCKER_KNOWN_PACKAGES[@]}"; do
     local _st; _st="$(dpkg-query -W -f='${Status}' "$p" 2>/dev/null || true)"
@@ -594,6 +749,8 @@ detect_protected() {
   if [[ "$_routes" == *"default "* ]]; then add_unique PROTECTED_FOUND "default route present: $(printf '%s\n' "$_routes" | grep '^default ' | head -1)"; fi
   UFW_STATE_BEFORE="$(ufw status 2>/dev/null | head -1 || echo unknown)"
   add_unique PROTECTED_FOUND "UFW state at detection: ${UFW_STATE_BEFORE} (tool never enables/resets UFW)"
+  NETWORK_SNAPSHOT_BEFORE="$(network_snapshot || true)"
+  add_unique PROTECTED_FOUND "network snapshot captured (hostname/iface/addrs/routes/DNS) for post-execute comparison"
   local _os; _os="$(os_id_version)"
   if os_supported; then
     add_row "os" "$_os (supported)" "preserve" "Ubuntu 24.04 LTS is the tested target of V1.0"
@@ -605,6 +762,9 @@ detect_protected() {
 run_detection() {
   DETECTED_ENGINES=(); DETECTED_PANELS=(); PLAN_PACKAGES=(); PLAN_DIRS=(); PLAN_FILES=(); PLAN_UNITS=(); PLAN_TIMERS=(); PLAN_CRON=()
   DOCKER_CONTAINERS=(); DOCKER_IMAGES=(); DOCKER_VOLUMES=(); DOCKER_NETWORKS=(); DOCKER_PACKAGES=(); FIREWALL_PLAN=(); VPN_INTERFACES=(); WEB_REVIEW=(); CERT_PLAN=()
+  DOCKER_LINKED_CONTAINERS=(); DOCKER_UNKNOWN_CONTAINERS=(); DOCKER_LINKED_IMAGES=(); DOCKER_UNKNOWN_IMAGES=()
+  DOCKER_LINKED_VOLUMES=(); DOCKER_UNKNOWN_VOLUMES=(); DOCKER_LINKED_NETWORKS=(); DOCKER_UNKNOWN_NETWORKS=()
+  DOCKER_DAEMON_UNAVAILABLE=0
   F2B_TABLES=(); AUTHKEY_FILES=(); F2B_PRESENT=0; F2B_DBFILE=""; F2B_BANNED_BEFORE=""; SSH_FINGERPRINTS_BEFORE=""
   detect_binaries || warn "detect_binaries finished non-zero (continuing)"
   detect_systemd || warn "detect_systemd finished non-zero (continuing)"
@@ -667,6 +827,9 @@ write_report() {
     echo "== WHAT WILL BE PRESERVED (protected checks found) =="
     if ((${#PROTECTED_FOUND[@]} == 0)); then echo "(none recorded)"; else printf '  - %s\n' "${PROTECTED_FOUND[@]}"; fi
     echo ""
+    echo "== NETWORK SNAPSHOT (captured at detection; execute compares it afterwards) =="
+    if [[ -n "${NETWORK_SNAPSHOT_BEFORE:-}" ]]; then printf '%s\n' "$NETWORK_SNAPSHOT_BEFORE"; else echo "(not captured)"; fi
+    echo ""
     echo "== MANUAL REVIEW REQUIRED =="
     if ((${#REVIEW_ITEMS[@]} == 0)); then echo "(see KEEP - manual review rows in the table)"; else printf '  - %s\n' "${REVIEW_ITEMS[@]}"; fi
     echo ""
@@ -681,8 +844,14 @@ apt_purge_guarded() {
   local -a pkgs=("$@")
   ((${#pkgs[@]} == 0)) && { log "apt purge: no packages"; return 0; }
   log "apt purge simulation for: $(join_space "${pkgs[@]}")"
-  local sim; sim="$(apt-get -s purge -y "${pkgs[@]}" 2>&1 || true)"
+  local sim="" sim_rc=0
+  sim="$(apt-get -s purge -y "${pkgs[@]}" 2>&1)" || sim_rc=$?
   printf '%s\n' "$sim" > "$REPORTS_DIR/apt-simulation-$TS.log"
+  if [[ "$sim_rc" != "0" ]]; then
+    die "apt-get simulation failed (exit=$sim_rc) — real purge REFUSED. Simulation output saved to $REPORTS_DIR/apt-simulation-$TS.log"
+  fi
+  # The simulation must have formed a complete, sane plan before any real purge.
+  printf '%s\n' "$sim" | grep -q 'packages will be REMOVED:' || die "apt simulation produced no removal plan — refusing real purge (see $REPORTS_DIR/apt-simulation-$TS.log)"
   local remv bad=""
   while IFS= read -r remv; do
     [[ "$remv" =~ ^(Remv|Purg)[[:space:]]+([^[:space:]]+) ]] || continue
@@ -691,11 +860,23 @@ apt_purge_guarded() {
     case "$rpkg" in linux-image-*|linux-modules-*|linux-headers-*) bad="$bad $rpkg";; esac
   done < <(printf '%s\n' "$sim" | grep -E '^(Remv|Purg) ' || true)
   [[ -n "$bad" ]] && die "apt simulation would remove protected packages:$bad — aborting before purge"
-  DEBIAN_FRONTEND=noninteractive apt-get purge -y "${pkgs[@]}"
+  # Every requested package must appear in the simulated removal plan.
+  local _want
+  for _want in "${pkgs[@]}"; do
+    if ! printf '%s\n' "$sim" | grep -Eq "^(Remv|Purg)[[:space:]]+${_want}([[:space:]]|\$)"; then
+      die "apt simulation does not plan to remove requested package '$_want' — refusing real purge (see $REPORTS_DIR/apt-simulation-$TS.log)"
+    fi
+  done
+  log "apt simulation OK (exit=0, plan covers all ${#pkgs[@]} requested package(s), no protected packages)"
+  DEBIAN_FRONTEND=noninteractive apt-get purge -y "${pkgs[@]}" || die "apt-get purge failed for: $(join_space "${pkgs[@]}")"
 }
+BACKUP_ROOT="/var/backups/vps-vpn-cleaner"
 backup_protected() {
-  local bdir="$PROJECT_DIR/backups/pre-execute-$TS"
-  mkdir -p "$bdir"
+  # Backups live in a persistent root-only location — never only in /tmp or
+  # next to a possibly ephemeral script copy. Verified before proceeding.
+  local bdir="$BACKUP_ROOT/pre-execute-$TS"
+  mkdir -p "$bdir" || die "cannot create backup dir $bdir"
+  chmod 700 "$BACKUP_ROOT" "$bdir" 2>/dev/null || true
   log "backing up protected configs to $bdir"
   collect_authorized_keys
   local -a files=()
@@ -721,12 +902,26 @@ print("fail2ban sqlite backed up")
 PY
   fi
   { printf '%s\n' "${SSH_T_BEFORE:-}"; echo "---"; nft list ruleset 2>&1; echo "---"; ufw status verbose 2>&1; } > "$bdir/network-baseline.txt" 2>&1 || true
-  log "backup written: $bdir"
+  # Verify the backup BEFORE any deletion is allowed to proceed.
+  local _tar="$bdir/protected-configs-$TS.tar.gz"
+  [[ -s "$_tar" ]] || die "backup verification failed: tar archive missing/empty at $_tar — refusing to delete anything"
+  tar -tzf "$_tar" > "$bdir/backup-manifest.txt" 2>/dev/null || die "backup verification failed: tar archive unreadable — refusing to delete anything"
+  if [[ "$F2B_PRESENT" == "1" ]]; then
+    [[ -s "$bdir/fail2ban.sqlite3" ]] || die "backup verification failed: Fail2Ban SQLite backup missing/empty — refusing to delete anything"
+  fi
+  chmod 600 "$bdir"/*.tar.gz "$bdir"/fail2ban.sqlite3 2>/dev/null || true
+  log "backup verified: $bdir (tar listing: $(wc -l < "$bdir/backup-manifest.txt") entries)"
 }
 prechecks_execute() {
-  # Test-only overrides must never weaken a real run.
+  # Test-only overrides must never weaken a real run: reject every
+  # VPN_CLEANER_* env var except the integrity checksum expectation.
+  local _bad_env="" _k
+  while IFS= read -r _k; do
+    [[ "$_k" == "VPN_CLEANER_EXPECTED_SHA256" ]] && continue
+    [[ -n "${!_k:-}" ]] && _bad_env+=" $_k"
+  done < <(compgen -e VPN_CLEANER_ 2>/dev/null | sort -u || true)
+  [[ -z "$_bad_env" ]] || die "test override env vars must be unset for --execute:$_bad_env"
   [[ -z "$ROOT_PREFIX" ]] || die "VPN_CLEANER_ROOT_PREFIX is set — refusing --execute with a test root override"
-  [[ "$DISABLE_DOCKER_DETECT" != "1" && "${VPN_CLEANER_DISABLE_FAIL2BAN_DETECT:-0}" != "1" ]] || die "test detection-disable env is set — refusing --execute"
   [[ "${EUID:-$(id -u)}" == "0" ]] || die "execute requires root"
   if [[ -r "$SCRIPT_PATH" ]]; then
     bash -n "$SCRIPT_PATH" || die "downloaded script fails syntax check (truncated/corrupt download?)"
@@ -790,12 +985,51 @@ confirm_execute() {
   [[ "$reply" == "$phrase" ]] || die "confirmation phrase mismatch — aborting, nothing was deleted"
   log "confirmation received"
 }
+confirm_docker() {
+  DOCKER_MODE="full"
+  command -v docker >/dev/null 2>&1 || return 0
+  docker info >/dev/null 2>&1 || die "Docker daemon unavailable — aborting before any deletion; restore Docker (systemctl start docker) and re-run"
+  local _has_objs=0
+  ((${#DOCKER_CONTAINERS[@]} > 0 || ${#DOCKER_IMAGES[@]} > 0 || ${#DOCKER_VOLUMES[@]} > 0 || ${#DOCKER_NETWORKS[@]} > 0)) && _has_objs=1
+  [[ "$_has_objs" == "1" ]] || { log "no Docker objects detected; no separate Docker confirmation needed"; return 0; }
+  local hn; hn="$(current_hostname)"
+  echo ""
+  echo "Docker objects detected on this host:"
+  echo "  linked to VPN (will be removed in either mode): containers=[$(join_space "${DOCKER_LINKED_CONTAINERS[@]:-}")] images=${#DOCKER_LINKED_IMAGES[@]} volumes=${#DOCKER_LINKED_VOLUMES[@]} networks=[$(join_space "${DOCKER_LINKED_NETWORKS[@]:-}")]"
+  echo "  UNKNOWN (no proven VPN link): containers=[$(join_space "${DOCKER_UNKNOWN_CONTAINERS[@]:-}")] images=${#DOCKER_UNKNOWN_IMAGES[@]} volumes=${#DOCKER_UNKNOWN_VOLUMES[@]} networks=[$(join_space "${DOCKER_UNKNOWN_NETWORKS[@]:-}")]"
+  [[ -r /dev/tty && -w /dev/tty ]] || die "interactive terminal required for Docker confirmation (ssh -tt)"
+  local reply="" linked_phrase full_phrase
+  linked_phrase="DELETE LINKED DOCKER FROM $hn"
+  full_phrase="DELETE ALL DOCKER FROM $hn"
+  if ((${#DOCKER_UNKNOWN_CONTAINERS[@]} == 0 && ${#DOCKER_UNKNOWN_IMAGES[@]} == 0 && ${#DOCKER_UNKNOWN_VOLUMES[@]} == 0 && ${#DOCKER_UNKNOWN_NETWORKS[@]} == 0)); then
+    echo "All detected Docker objects are linked to the VPN installation."
+    echo "Type exactly: $full_phrase"
+    read -r reply < /dev/tty || true
+    [[ "$reply" == "$full_phrase" ]] || die "Docker confirmation mismatch — aborting before any deletion"
+    DOCKER_MODE="full"
+  else
+    echo "WARNING: objects without proven VPN link were detected (listed above as UNKNOWN)."
+    echo "They will be KEPT, and the Docker engine itself will NOT be removed, unless you explicitly confirm full removal:"
+    echo "  linked-only: $linked_phrase"
+    echo "  full Docker: $full_phrase"
+    read -r reply < /dev/tty || true
+    if [[ "$reply" == "$linked_phrase" ]]; then
+      DOCKER_MODE="linked-only"
+    elif [[ "$reply" == "$full_phrase" ]]; then
+      DOCKER_MODE="full"
+    else
+      die "Docker confirmation mismatch — aborting before any deletion (unknown objects were NOT confirmed)"
+    fi
+  fi
+  log "Docker mode: $DOCKER_MODE"
+}
 run_execute() {
   prechecks_execute
   run_detection
   write_report "$REPORTS_DIR/execute-plan-$TS.txt" "EXECUTE-PLAN"
   backup_protected
   confirm_execute
+  confirm_docker
   # Stage 2: stop linked non-docker units/timers we planned (never protected units).
   # Fail-safe: a unit we can see but cannot stop aborts the run before any deletion.
   local u
@@ -808,30 +1042,44 @@ run_execute() {
       log "planned unit $u not loaded (already gone) — skipping"
     fi
   done
-  # Stage 3-5: Docker. Fail-safe: any stop/remove failure aborts BEFORE package
-  # purge or directory deletion, so a half-removed Docker is never bulldozed.
-  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-    if ((${#DOCKER_CONTAINERS[@]} > 0)); then
-      docker stop $(docker ps -aq 2>/dev/null) >/dev/null 2>&1 || die "docker stop failed — aborting before package/dir removal (re-run safely after fixing)"
+  # Stage 3-5: Docker (mode from confirm_docker: full | linked-only).
+  # Fail-safe: any stop/remove failure aborts BEFORE package purge or dir deletion.
+  if command -v docker >/dev/null 2>&1; then
+    docker info >/dev/null 2>&1 || die "Docker daemon unavailable — aborting; restore Docker daemon and re-run (nothing in Docker storage was touched)"
+    local -a _rm_containers=() _rm_images=() _rm_volumes=() _rm_networks=()
+    if [[ "$DOCKER_MODE" == "linked-only" ]]; then
+      _rm_containers=("${DOCKER_LINKED_CONTAINERS[@]}")
+      _rm_images=("${DOCKER_LINKED_IMAGES[@]}")
+      _rm_volumes=("${DOCKER_LINKED_VOLUMES[@]}")
+      _rm_networks=("${DOCKER_LINKED_NETWORKS[@]}")
+    else
+      _rm_containers=("${DOCKER_LINKED_CONTAINERS[@]}" "${DOCKER_UNKNOWN_CONTAINERS[@]}")
+      _rm_images=("${DOCKER_IMAGES[@]}")
+      _rm_volumes=("${DOCKER_VOLUMES[@]}")
+      _rm_networks=("${DOCKER_NETWORKS[@]}")
     fi
-    local _allc; _allc="$(docker ps -aq 2>/dev/null || true)"
-    if [[ -n "$_allc" ]]; then
-      docker rm -f $(docker ps -aq 2>/dev/null) >/dev/null 2>&1 || die "docker rm failed — aborting before package/dir removal"
+    if ((${#_rm_containers[@]} > 0)); then
+      docker stop "${_rm_containers[@]}" >/dev/null 2>&1 || die "docker stop failed for selected containers — aborting before package/dir removal"
+      docker rm -f "${_rm_containers[@]}" >/dev/null 2>&1 || die "docker rm failed — aborting before package/dir removal"
     fi
-    if ((${#DOCKER_IMAGES[@]} > 0)); then docker rmi -f "${DOCKER_IMAGES[@]}" >/dev/null 2>&1 || die "docker rmi failed — aborting before package/dir removal"; fi
-    if ((${#DOCKER_VOLUMES[@]} > 0)); then docker volume rm -f "${DOCKER_VOLUMES[@]}" >/dev/null 2>&1 || die "docker volume rm failed — aborting before package/dir removal"; fi
+    if ((${#_rm_images[@]} > 0)); then docker rmi -f "${_rm_images[@]}" >/dev/null 2>&1 || die "docker rmi failed — aborting before package/dir removal"; fi
+    if ((${#_rm_volumes[@]} > 0)); then docker volume rm -f "${_rm_volumes[@]}" >/dev/null 2>&1 || die "docker volume rm failed — aborting before package/dir removal"; fi
     local n
-    for n in "${DOCKER_NETWORKS[@]}"; do docker network rm "$n" >/dev/null 2>&1 || die "docker network rm '$n' failed — aborting before package/dir removal"; done
-    for u in docker.socket docker.service containerd.service; do
-      if systemctl cat "$u" >/dev/null 2>&1; then
-        systemctl disable --now "$u" >/dev/null 2>&1 || die "failed to disable $u — aborting before package removal"
-      fi
-    done
+    for n in "${_rm_networks[@]}"; do docker network rm "$n" >/dev/null 2>&1 || die "docker network rm '$n' failed — aborting before package/dir removal"; done
+    if [[ "$DOCKER_MODE" == "full" ]]; then
+      for u in docker.socket docker.service containerd.service; do
+        if systemctl cat "$u" >/dev/null 2>&1; then
+          systemctl disable --now "$u" >/dev/null 2>&1 || die "failed to disable $u — aborting before package removal"
+        fi
+      done
+    else
+      log "linked-only mode: Docker engine, units and storage are KEPT (unknown objects remain)"
+    fi
   fi
-  if ((${#DOCKER_PACKAGES[@]} > 0)); then apt_purge_guarded "${DOCKER_PACKAGES[@]}" || die "docker package purge failed — aborting"; fi
-  # Docker apt repo (exact file verified to contain download.docker.com at detection)
+  if [[ "$DOCKER_MODE" == "full" && ${#DOCKER_PACKAGES[@]} -gt 0 ]]; then apt_purge_guarded "${DOCKER_PACKAGES[@]}" || die "docker package purge failed — aborting"; fi
+  # Docker apt repo (exact file verified to contain download.docker.com at detection; full mode only)
   local repo="/etc/apt/sources.list.d/docker.list"
-  if is_planned_path "$(normalize_path "$repo")" && [[ -f "$repo" ]]; then
+  if [[ "$DOCKER_MODE" == "full" ]] && is_planned_path "$(normalize_path "$repo")" && [[ -f "$repo" ]]; then
     assert_safe_removal_path "$repo"
     rm -f -- "$repo" || die "failed to remove docker apt source $repo"
     log "removed docker apt source $repo"
@@ -839,10 +1087,18 @@ run_execute() {
   # Stage 6-7: planned dirs/files (panel/VPN configs, linked web/certs are inside planned dirs or planned paths)
   local p
   for p in "${PLAN_DIRS[@]}"; do
+    if [[ "$DOCKER_MODE" == "linked-only" ]]; then
+      case "$p" in /var/lib/docker|/var/lib/containerd|/etc/docker|/etc/containerd|/opt/containerd|/root/.docker)
+        log "linked-only mode: keeping Docker path $p"; continue ;;
+      esac
+    fi
     assert_safe_removal_path "$p"
     if [[ -d "$p" ]]; then rm -rf -- "$p" || die "rm failed for dir $p"; log "removed dir $p"; fi
   done
   for p in "${PLAN_FILES[@]}" "${PLAN_CRON[@]}"; do
+    if [[ "$DOCKER_MODE" == "linked-only" && "$p" == "/etc/apt/keyrings/docker.asc" ]]; then
+      log "linked-only mode: keeping Docker apt keyring $p"; continue
+    fi
     assert_safe_removal_path "$p"
     if [[ -e "$p" || -L "$p" ]]; then rm -f -- "$p" || die "rm failed for file $p"; log "removed file $p"; fi
   done
@@ -885,6 +1141,11 @@ run_execute() {
   fi
   local _post_routes; _post_routes="$(ip route 2>/dev/null || true)"
   [[ "$_post_routes" == *"default "* ]] || die "POST-CHECK FAILED: default route lost"
+  if [[ -n "${NETWORK_SNAPSHOT_BEFORE:-}" ]]; then
+    local _net_after; _net_after="$(network_snapshot || true)"
+    [[ "$_net_after" == "$NETWORK_SNAPSHOT_BEFORE" ]] || die "POST-CHECK FAILED: network state changed (hostname/iface/addrs/routes/DNS snapshot differs; see execute-plan report)"
+    log "post-check network snapshot unchanged"
+  fi
   local ufw_after; ufw_after="$(ufw status 2>/dev/null | head -1 || true)"
   [[ "$ufw_after" == "$UFW_STATE_BEFORE" ]] || warn "UFW state changed: before='$UFW_STATE_BEFORE' after='$ufw_after' (this tool never toggles UFW; investigate)"
   log "post-checks passed (sshd -T unchanged, authorized_keys unchanged, Fail2Ban state preserved if present, default route present)"
@@ -925,14 +1186,15 @@ run_self_test() {
   if [[ "${#empty_arr[@]}" == "1" ]]; then t_pass "add_unique dedupes"; else t_fail "add_unique dedupes"; fi
   if in_array "openssh-server" "${PROTECTED_PACKAGES[@]}"; then t_pass "openssh-server in protected packages"; else t_fail "openssh-server in protected packages"; fi
   t_protected "/etc/ssh/sshd_config.d/99-any-name.conf" "any sshd drop-in name is protected generically"
-  local _phrase; _phrase="$(VPN_CLEANER_HOSTNAME=fixture-host.invalid confirmation_phrase)"
-  if [[ "$_phrase" == "DELETE VPN SOFTWARE FROM fixture-host.invalid" ]]; then t_pass "confirmation phrase is built dynamically from hostname"; else t_fail "confirmation phrase is built dynamically from hostname (got: $_phrase)"; fi
   local _tmp; _tmp="$(mktemp -d)"
   if [[ -n "$_tmp" && "$_tmp" == /tmp/* ]]; then
-    mkdir -p "$_tmp/etc/ssh/sshd_config.d" "$_tmp/etc/fail2ban"
+    mkdir -p "$_tmp/bin" "$_tmp/etc/ssh/sshd_config.d" "$_tmp/etc/fail2ban"
+    printf '#!/bin/sh\necho fixture-host-xyz\n' > "$_tmp/bin/hostname"; chmod +x "$_tmp/bin/hostname"
     printf 'Port 2222\n' > "$_tmp/etc/ssh/sshd_config"
     printf 'dbfile = /custom/fail2ban.sqlite3\n' > "$_tmp/etc/fail2ban/fail2ban.conf"
-    local _p _db
+    local _phrase _p _db
+    _phrase="$(PATH="$_tmp/bin:$PATH" confirmation_phrase)"
+    if [[ "$_phrase" == "DELETE VPN SOFTWARE FROM fixture-host-xyz" ]]; then t_pass "confirmation phrase comes from hostname command (stubbed)"; else t_fail "confirmation phrase comes from hostname command (stubbed) (got: $_phrase)"; fi
     _p="$(VPN_CLEANER_ROOT_PREFIX="$_tmp" ssh_port)"
     if [[ "$_p" == "2222" ]]; then t_pass "ssh_port reads non-standard port from config fixture"; else t_fail "ssh_port reads non-standard port from config fixture (got: $_p)"; fi
     _db="$(VPN_CLEANER_ROOT_PREFIX="$_tmp" f2b_dbfile)"
@@ -953,8 +1215,9 @@ Usage: $0 [--dry-run|--report|--execute|--self-test|--version|--help]
   --self-test    internal path/argument/portability safety tests, no system changes
   --version      print tool version
   --help         this text
-Env overrides (tests): VPN_CLEANER_ROOT_PREFIX, VPN_CLEANER_DISABLE_DOCKER_DETECT,
-  VPN_CLEANER_DISABLE_FAIL2BAN_DETECT, VPN_CLEANER_HOSTNAME, VPN_CLEANER_EXPECTED_HOSTNAME,
+Env overrides (tests/dry-run only; rejected in --execute except the SHA256 check):
+  VPN_CLEANER_ROOT_PREFIX, VPN_CLEANER_DISABLE_DOCKER_DETECT,
+  VPN_CLEANER_DISABLE_FAIL2BAN_DETECT, VPN_CLEANER_EXPECTED_HOSTNAME,
   VPN_CLEANER_EXPECTED_IP, VPN_CLEANER_EXPECTED_SHA256, VPN_CLEANER_REPORTS_DIR
 EOF
 }

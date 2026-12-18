@@ -120,7 +120,8 @@ F=$(new_fake); mkdir -p "$F/etc/ssh"; printf 'Port 22222\n' > "$F/etc/ssh/sshd_c
 P="$(ROOT_PREFIX="$F" ssh_port)"
 [[ "$P" == "22222" ]] && ok "ssh_port: 22222 from fixture" || bad "ssh_port: 22222 from fixture (got $P)"
 cleanup "$F"
-PH="$(VPN_CLEANER_HOSTNAME=scenario-host-01 confirmation_phrase)"
+mkdir -p "$F/bin"; printf '#!/bin/sh\necho scenario-host-01\n' > "$F/bin/hostname"; chmod +x "$F/bin/hostname"
+PH="$(PATH="$F/bin:$PATH" confirmation_phrase)"
 [[ "$PH" == "DELETE VPN SOFTWARE FROM scenario-host-01" ]] && ok "phrase: built from fixture hostname" || bad "phrase: built from fixture hostname (got $PH)"
 # (equality assertion above already proves the phrase is built from the fixture hostname only)
 

@@ -14,6 +14,10 @@ fi
 run test_protected_paths.sh
 run test_args.sh
 run test_scenarios.sh
+run test_apt_guard.sh
+run test_docker_safety.sh
+run test_env_overrides.sh
+run test_systemd_fixture.sh
 run test_detection.sh
 run test_empty_and_idempotent.sh
 echo ""

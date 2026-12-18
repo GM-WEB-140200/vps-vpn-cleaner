@@ -58,7 +58,11 @@ apt, bash, coreutils, init, linux-image-*/modules/headers, grub-*,
 systemd-resolved, iproute2, cron, rsyslog, dbus, polkitd. If an
 `apt-get -s purge` simulation would remove any of these, the purge is refused.
 
-## The tool itself
-- The directory containing the running script and its `reports/`/`backups/`
-  (next to the script) — the cleaner never deletes itself, its reports or
-  its backups.
+## The tool itself & its backups
+- The directory containing the running script and its `reports/` (next to
+  the script) — the cleaner never deletes itself or its reports.
+- Pre-execute backups live only in the persistent root-only directory
+  `/var/backups/vps-vpn-cleaner/pre-execute-<timestamp>/` (700), are verified
+  (tar listing + SQLite copy) before execution proceeds, and are never a
+  deletion target. A run that starts from `/tmp` therefore never leaves its
+  only protected-config copy in `/tmp`.

@@ -28,23 +28,33 @@ maintenance units named after the same vendor prefix). Panels are also recognise
 custom systemd units whose `ExecStart` references a detected panel path, and
 containers managed through the Docker socket (no compose files may exist).
 
-## Docker (full removal when present on a VPN host)
-Detection: CLI + reachable daemon; containers, images, volumes, custom
-networks enumerated live. Removal plan (execute): stop/rm containers, rmi all
-images, rm volumes, rm custom networks, disable `docker.*`/`containerd`
-units, purge only actually-installed packages from the exact known list
-(`docker-ce`, `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`,
+## Docker (explicit, classified removal)
+Detection: CLI + reachable daemon; containers, images, volumes and custom
+networks are enumerated live and **classified per object**: *linked* (proven
+VPN/panel evidence from name/image tokens, mounts under planned panel paths,
+or a shared network with a linked container) vs *unknown* (no proven link).
+A present-but-unreachable daemon is a hard stop: Docker storage is never
+planned for deletion in that state (restore the daemon and re-run); residual
+storage paths are only planned when the engine is already gone.
+Execute requires a second TTY confirmation on top of the main phrase:
+`DELETE LINKED DOCKER FROM <hostname>` removes only linked objects and keeps
+the engine; `DELETE ALL DOCKER FROM <hostname>` additionally removes unknown
+objects, then disables `docker.*`/`containerd` units, purges only
+actually-installed packages from the exact known list (`docker-ce`,
+`docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`,
 `docker-compose-plugin`, `docker-model-plugin`, `docker-ce-rootless-extras`,
-`docker.io`, …), remove the apt source only if it verifiably contains
-`download.docker.com` (plus its keyring), remove data paths
+`docker.io`, …), removes the apt source only if it verifiably contains
+`download.docker.com` (plus its keyring), and removes data paths
 `/var/lib/docker`, `/var/lib/containerd`, `/opt/containerd`, `/etc/docker`,
-`/etc/containerd`, `/root/.docker`. No blanket `apt autoremove` is executed.
+`/etc/containerd`, `/root/.docker`. Any stop/remove failure aborts before
+package/dir deletion. No blanket `apt autoremove` is executed.
 Container env/cmd/startup contents are never read or printed.
 
 ## Related components (only with proven linkage)
 - Host nginx/Apache/HAProxy/Caddy/Lighttpd: removed **only** if their unit
   references a detected panel/VPN path; otherwise KEEP + manual review.
-  Containerised web servers: removed with Docker (all containers).
+  Containerised web servers: classified like any container (linked only with
+  evidence such as panel-path mounts or a panel-prefixed name).
 - Certbot / Let's Encrypt: certs inside planned removal dirs, or
   `/etc/letsencrypt/live/<domain>` whose domain also exists under a planned
   panel dir; everything else KEEP + review. Private-key contents are never
